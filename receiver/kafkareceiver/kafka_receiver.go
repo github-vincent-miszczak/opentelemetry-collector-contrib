@@ -31,11 +31,13 @@ import (
 
 const transport = "kafka"
 
-type consumeMessageFunc func(ctx context.Context, message kafkaMessage, attrs attribute.Set) error
+// consumeMessagesFunc processes one or more messages via an iterator.
+type consumeMessagesFunc func(ctx context.Context, messages iter.Seq2[kafkaMessage, attribute.Set]) error
 
-type newConsumeMessageFunc func(host component.Host, obsrecv *receiverhelper.ObsReport,
+// newConsumeMessagesFunc creates a consumeMessagesFunc.
+type newConsumeMessagesFunc func(host component.Host, obsrecv *receiverhelper.ObsReport,
 	telBldr *metadata.TelemetryBuilder,
-) (consumeMessageFunc, error)
+) (consumeMessagesFunc, error)
 
 // messageHandler provides a generic interface for handling messages for a pdata type.
 type messageHandler[T plog.Logs | pmetric.Metrics | ptrace.Traces | pprofile.Profiles] interface {
@@ -67,10 +69,10 @@ type messageHandler[T plog.Logs | pmetric.Metrics | ptrace.Traces | pprofile.Pro
 }
 
 func newLogsReceiver(config *Config, set receiver.Settings, nextConsumer consumer.Logs) (receiver.Logs, error) {
-	newConsumeMessageFunc := func(host component.Host,
+	newConsumeFn := func(host component.Host,
 		obsrecv *receiverhelper.ObsReport,
 		telBldr *metadata.TelemetryBuilder,
-	) (consumeMessageFunc, error) {
+	) (consumeMessagesFunc, error) {
 		unmarshaler, err := newLogsUnmarshaler(config.Logs.Encoding, set, host)
 		if err != nil {
 			return nil, err
@@ -81,26 +83,28 @@ func newLogsReceiver(config *Config, set receiver.Settings, nextConsumer consume
 		if config.Logs.excludeTopicAlias != "" {
 			set.Logger.Warn("logs.exclude_topic is deprecated, please use logs.exclude_topics instead")
 		}
-		return func(ctx context.Context, message kafkaMessage, attrs attribute.Set) error {
-			return processMessage(ctx, message, config, set.Logger, telBldr,
-				&logsHandler{
-					unmarshaler: unmarshaler,
-					obsrecv:     obsrecv,
-					consumer:    nextConsumer,
-					encoding:    config.Logs.Encoding,
+		return func(ctx context.Context, messages iter.Seq2[kafkaMessage, attribute.Set]) error {
+			return processMessages(ctx, messages, config, set.Logger, telBldr,
+				&logsBatchHandler{
+					logsHandler: &logsHandler{
+						unmarshaler: unmarshaler,
+						obsrecv:     obsrecv,
+						consumer:    nextConsumer,
+						encoding:    config.Logs.Encoding,
+					},
 				},
-				attrs,
 			)
 		}, nil
 	}
-	return newReceiver(config, set, config.Logs.Topics, config.Logs.ExcludeTopics, newConsumeMessageFunc)
+
+	return newReceiver(config, set, config.Logs.Topics, config.Logs.ExcludeTopics, newConsumeFn)
 }
 
 func newMetricsReceiver(config *Config, set receiver.Settings, nextConsumer consumer.Metrics) (receiver.Metrics, error) {
-	newConsumeMessageFunc := func(host component.Host,
+	newConsumeFn := func(host component.Host,
 		obsrecv *receiverhelper.ObsReport,
 		telBldr *metadata.TelemetryBuilder,
-	) (consumeMessageFunc, error) {
+	) (consumeMessagesFunc, error) {
 		unmarshaler, err := newMetricsUnmarshaler(config.Metrics.Encoding, set, host)
 		if err != nil {
 			return nil, err
@@ -112,26 +116,28 @@ func newMetricsReceiver(config *Config, set receiver.Settings, nextConsumer cons
 			set.Logger.Warn("metrics.exclude_topic is deprecated, please use metrics.exclude_topics instead")
 		}
 
-		return func(ctx context.Context, message kafkaMessage, attrs attribute.Set) error {
-			return processMessage(ctx, message, config, set.Logger, telBldr,
-				&metricsHandler{
-					unmarshaler: unmarshaler,
-					obsrecv:     obsrecv,
-					consumer:    nextConsumer,
-					encoding:    config.Metrics.Encoding,
+		return func(ctx context.Context, messages iter.Seq2[kafkaMessage, attribute.Set]) error {
+			return processMessages(ctx, messages, config, set.Logger, telBldr,
+				&metricsBatchHandler{
+					metricsHandler: &metricsHandler{
+						unmarshaler: unmarshaler,
+						obsrecv:     obsrecv,
+						consumer:    nextConsumer,
+						encoding:    config.Metrics.Encoding,
+					},
 				},
-				attrs,
 			)
 		}, nil
 	}
-	return newReceiver(config, set, config.Metrics.Topics, config.Metrics.ExcludeTopics, newConsumeMessageFunc)
+
+	return newReceiver(config, set, config.Metrics.Topics, config.Metrics.ExcludeTopics, newConsumeFn)
 }
 
 func newTracesReceiver(config *Config, set receiver.Settings, nextConsumer consumer.Traces) (receiver.Traces, error) {
-	consumeFn := func(host component.Host,
+	newConsumeFn := func(host component.Host,
 		obsrecv *receiverhelper.ObsReport,
 		telBldr *metadata.TelemetryBuilder,
-	) (consumeMessageFunc, error) {
+	) (consumeMessagesFunc, error) {
 		unmarshaler, err := newTracesUnmarshaler(config.Traces.Encoding, set, host)
 		if err != nil {
 			return nil, err
@@ -144,26 +150,28 @@ func newTracesReceiver(config *Config, set receiver.Settings, nextConsumer consu
 			set.Logger.Warn("traces.exclude_topic is deprecated, please use traces.exclude_topics instead")
 		}
 
-		return func(ctx context.Context, message kafkaMessage, attrs attribute.Set) error {
-			return processMessage(ctx, message, config, set.Logger, telBldr,
-				&tracesHandler{
-					unmarshaler: unmarshaler,
-					obsrecv:     obsrecv,
-					consumer:    nextConsumer,
-					encoding:    config.Traces.Encoding,
+		return func(ctx context.Context, messages iter.Seq2[kafkaMessage, attribute.Set]) error {
+			return processMessages(ctx, messages, config, set.Logger, telBldr,
+				&tracesBatchHandler{
+					tracesHandler: &tracesHandler{
+						unmarshaler: unmarshaler,
+						obsrecv:     obsrecv,
+						consumer:    nextConsumer,
+						encoding:    config.Traces.Encoding,
+					},
 				},
-				attrs,
 			)
 		}, nil
 	}
-	return newReceiver(config, set, config.Traces.Topics, config.Traces.ExcludeTopics, consumeFn)
+
+	return newReceiver(config, set, config.Traces.Topics, config.Traces.ExcludeTopics, newConsumeFn)
 }
 
 func newProfilesReceiver(config *Config, set receiver.Settings, nextConsumer xconsumer.Profiles) (xreceiver.Profiles, error) {
-	consumeFn := func(host component.Host,
+	newConsumeFn := func(host component.Host,
 		obsrecv *receiverhelper.ObsReport,
 		telBldr *metadata.TelemetryBuilder,
-	) (consumeMessageFunc, error) {
+	) (consumeMessagesFunc, error) {
 		unmarshaler, err := newProfilesUnmarshaler(config.Profiles.Encoding, set, host)
 		if err != nil {
 			return nil, err
@@ -175,19 +183,21 @@ func newProfilesReceiver(config *Config, set receiver.Settings, nextConsumer xco
 			set.Logger.Warn("profiles.exclude_topic is deprecated, please use profiles.exclude_topics instead")
 		}
 
-		return func(ctx context.Context, message kafkaMessage, attrs attribute.Set) error {
-			return processMessage(ctx, message, config, set.Logger, telBldr,
-				&profilesHandler{
-					unmarshaler: unmarshaler,
-					obsrecv:     obsrecv,
-					consumer:    nextConsumer,
-					encoding:    config.Profiles.Encoding,
+		return func(ctx context.Context, messages iter.Seq2[kafkaMessage, attribute.Set]) error {
+			return processMessages(ctx, messages, config, set.Logger, telBldr,
+				&profilesBatchHandler{
+					profilesHandler: &profilesHandler{
+						unmarshaler: unmarshaler,
+						obsrecv:     obsrecv,
+						consumer:    nextConsumer,
+						encoding:    config.Profiles.Encoding,
+					},
 				},
-				attrs,
 			)
 		}, nil
 	}
-	return newReceiver(config, set, config.Profiles.Topics, config.Profiles.ExcludeTopics, consumeFn)
+
+	return newReceiver(config, set, config.Profiles.Topics, config.Profiles.ExcludeTopics, newConsumeFn)
 }
 
 func newReceiver(
@@ -195,10 +205,7 @@ func newReceiver(
 	set receiver.Settings,
 	topics []string,
 	excludeTopics []string,
-	consumeFn func(host component.Host,
-		obsrecv *receiverhelper.ObsReport,
-		telBldr *metadata.TelemetryBuilder,
-	) (consumeMessageFunc, error),
+	consumeFn newConsumeMessagesFunc,
 ) (component.Component, error) {
 	return newFranzKafkaConsumer(config, set, topics, excludeTopics, consumeFn)
 }
@@ -367,52 +374,144 @@ func (*profilesHandler) getUnmarshalFailureCounter(telBldr *metadata.TelemetryBu
 	return telBldr.KafkaReceiverUnmarshalFailedProfiles
 }
 
-// processMessage is a generic function that processes any KafkaMessage using a messageHandler
-func processMessage[T plog.Logs | pmetric.Metrics | ptrace.Traces | pprofile.Profiles](
+// batchMessageHandler extends messageHandler with batch merge capability.
+type batchMessageHandler[T plog.Logs | pmetric.Metrics | ptrace.Traces | pprofile.Profiles] interface {
+	messageHandler[T]
+
+	// newEmpty creates a new empty instance of the pdata type.
+	newEmpty() T
+
+	// mergeTo merges the source data into the destination.
+	mergeTo(dest, src T)
+}
+
+// processMessages is the batch variant of processMessage that processes multiple messages.
+func processMessages[T plog.Logs | pmetric.Metrics | ptrace.Traces | pprofile.Profiles](
 	ctx context.Context,
-	message kafkaMessage,
+	messages iter.Seq2[kafkaMessage, attribute.Set],
 	config *Config,
 	logger *zap.Logger,
 	telBldr *metadata.TelemetryBuilder,
-	handler messageHandler[T],
-	attrs attribute.Set,
+	handler batchMessageHandler[T],
 ) error {
-	if logger.Core().Enabled(zap.DebugLevel) {
-		logger.Debug("kafka message received",
-			zap.String("value", string(message.value())),
-			zap.Time("timestamp", message.timestamp()),
-			zap.String("topic", message.topic()),
-			zap.Int32("partition", message.partition()),
-			zap.Int64("offset", message.offset()),
-		)
-	}
-
-	ctx = contextWithHeaders(ctx, message.headers())
+	merged := handler.newEmpty()
+	totalItems := 0
+	var firstMessage kafkaMessage
+	batchIndex := 0
 
 	obsCtx := handler.startObsReport(ctx)
-	data, n, err := handler.unmarshalData(message.value())
-	if err != nil {
-		handler.getUnmarshalFailureCounter(telBldr).Add(ctx, 1, metric.WithAttributeSet(attrs))
-		logger.Error("failed to unmarshal message", zap.Error(err))
-		handler.endObsReport(obsCtx, n, err)
-		// Return permanent error for unmarshalling failures
-		return consumererror.NewPermanent(err)
-	}
 
-	// Add resource attributes from headers if configured
-	if config.HeaderExtraction.ExtractHeaders {
-		for key, value := range getMessageHeaderResourceAttributes(
-			message.headers(), config.HeaderExtraction.Headers,
-		) {
-			for resource := range handler.getResources(data) {
-				resource.Attributes().PutStr(key, value)
+	for message, msgAttrs := range messages {
+		if firstMessage == nil {
+			firstMessage = message
+		}
+
+		if logger.Core().Enabled(zap.DebugLevel) {
+			logger.Debug("kafka message received (batch)",
+				zap.String("value", string(message.value())),
+				zap.Time("timestamp", message.timestamp()),
+				zap.String("topic", message.topic()),
+				zap.Int32("partition", message.partition()),
+				zap.Int64("offset", message.offset()),
+				zap.Int("batch_index", batchIndex),
+			)
+		}
+		batchIndex++
+
+		data, n, err := handler.unmarshalData(message.value())
+		if err != nil {
+			handler.getUnmarshalFailureCounter(telBldr).Add(ctx, 1, metric.WithAttributeSet(msgAttrs))
+			logger.Error("failed to unmarshal message", zap.Error(err),
+				zap.Int64("offset", message.offset()),
+			)
+			handler.endObsReport(obsCtx, totalItems, err)
+			// Return permanent error for unmarshalling failures.
+			// In batch modes (per_partition, per_poll), this intentionally aborts the
+			// entire batch: a malformed message is considered a permanent failure that
+			// should not be silently skipped.
+			return consumererror.NewPermanent(err)
+		}
+
+		// Add resource attributes from headers if configured
+		if config.HeaderExtraction.ExtractHeaders {
+			for key, value := range getMessageHeaderResourceAttributes(
+				message.headers(), config.HeaderExtraction.Headers,
+			) {
+				for resource := range handler.getResources(data) {
+					resource.Attributes().PutStr(key, value)
+				}
 			}
 		}
+
+		handler.mergeTo(merged, data)
+		totalItems += n
 	}
 
-	err = handler.consumeData(ctx, data)
-	handler.endObsReport(obsCtx, n, err)
+	if firstMessage == nil {
+		return nil // Empty iterator
+	}
+
+	// Use the context with headers from the first message for the consumer call.
+	// In batch modes, only the first message's headers are propagated. For per_poll
+	// mode, "first" is determined by partition iteration order which may vary across
+	// polls. This is by design: batch mode prioritizes throughput over per-message
+	// header fidelity. Use header_extraction for per-message header propagation as
+	// resource attributes instead.
+	ctx = contextWithHeaders(ctx, firstMessage.headers())
+
+	err := handler.consumeData(ctx, merged)
+	handler.endObsReport(obsCtx, totalItems, err)
 	return err
+}
+
+// Batch handler implementations that extend the base handlers with merge capability.
+
+type logsBatchHandler struct {
+	*logsHandler
+}
+
+func (h *logsBatchHandler) newEmpty() plog.Logs {
+	return plog.NewLogs()
+}
+
+func (h *logsBatchHandler) mergeTo(dest, src plog.Logs) {
+	src.ResourceLogs().MoveAndAppendTo(dest.ResourceLogs())
+}
+
+type metricsBatchHandler struct {
+	*metricsHandler
+}
+
+func (h *metricsBatchHandler) newEmpty() pmetric.Metrics {
+	return pmetric.NewMetrics()
+}
+
+func (h *metricsBatchHandler) mergeTo(dest, src pmetric.Metrics) {
+	src.ResourceMetrics().MoveAndAppendTo(dest.ResourceMetrics())
+}
+
+type tracesBatchHandler struct {
+	*tracesHandler
+}
+
+func (h *tracesBatchHandler) newEmpty() ptrace.Traces {
+	return ptrace.NewTraces()
+}
+
+func (h *tracesBatchHandler) mergeTo(dest, src ptrace.Traces) {
+	src.ResourceSpans().MoveAndAppendTo(dest.ResourceSpans())
+}
+
+type profilesBatchHandler struct {
+	*profilesHandler
+}
+
+func (h *profilesBatchHandler) newEmpty() pprofile.Profiles {
+	return pprofile.NewProfiles()
+}
+
+func (h *profilesBatchHandler) mergeTo(dest, src pprofile.Profiles) {
+	src.ResourceProfiles().MoveAndAppendTo(dest.ResourceProfiles())
 }
 
 func getMessageHeaderResourceAttributes(h messageHeaders, resHeaders []string) iter.Seq2[string, string] {

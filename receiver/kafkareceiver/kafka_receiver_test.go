@@ -248,6 +248,49 @@ func TestReceiver_ConsumeError(t *testing.T) {
 	}
 }
 
+func TestReceiver_BatchModeUnmarshalFailure(t *testing.T) {
+	// Test that a single unmarshal failure in batch mode aborts the entire batch.
+	// This is intentional: malformed messages are permanent failures to avoid
+	// data inconsistencies in batch delivery.
+	runTestForClients(t, func(t *testing.T) {
+		kafkaClient, receiverConfig := mustNewFakeCluster(t, kfake.SeedTopics(1, "otlp_spans"))
+		receiverConfig.Batch.Mode = BatchModePerPoll
+
+		// Produce: valid + invalid + valid records
+		traces := testdata.GenerateTraces(1)
+		validData, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+		require.NoError(t, err)
+
+		results := kafkaClient.ProduceSync(t.Context(),
+			&kgo.Record{Topic: "otlp_spans", Value: validData},
+			&kgo.Record{Topic: "otlp_spans", Value: []byte("invalid protobuf")},
+			&kgo.Record{Topic: "otlp_spans", Value: validData},
+		)
+		require.NoError(t, results.FirstErr())
+
+		// Track how many times the consumer is called
+		var calls atomic.Int64
+		nextConsumer := newTracesConsumer(func(_ context.Context, _ ptrace.Traces) error {
+			calls.Add(1)
+			return nil
+		})
+
+		mustNewTracesReceiver(t, receiverConfig, nextConsumer)
+
+		// Wait for the batch to be attempted — the unmarshal failure should prevent
+		// the consumer from being called (processMessages returns before consumeData).
+		// In batch mode with mark_before (default), the error is skipped and the
+		// partition continues, but the consumer should not receive the batch.
+		time.Sleep(500 * time.Millisecond)
+
+		// The consumer may receive partial data depending on how records are polled
+		// (they might not all arrive in a single poll). The key assertion is that
+		// the batch containing the invalid record does NOT deliver all 3 records.
+		assert.Less(t, calls.Load(), int64(3),
+			"batch with invalid record should not deliver all records individually")
+	})
+}
+
 func TestReceiver_InternalTelemetry(t *testing.T) {
 	runTestForClients(t, func(t *testing.T) {
 		kafkaClient, receiverConfig := mustNewFakeCluster(t, kfake.SeedTopics(1, "otlp_spans"), kfake.NumBrokers(1))

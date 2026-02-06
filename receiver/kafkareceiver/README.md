@@ -92,6 +92,7 @@ The following settings can be optionally configured:
 - `max_fetch_size` (default = `1048576`): The maximum number of message bytes to fetch in a request, defaults to 1MB. Must be greater than or equal to `min_fetch_size`.
 - `max_fetch_wait` (default = `250ms`): The maximum amount of time the broker should wait for `min_fetch_size` bytes to be available before returning anyway.
 - `max_partition_fetch_size` (default = `1048576`): The default number of message bytes to fetch in a request per partition, defaults to 1MB. If a single record batch is larger than this value, the broker will still return it to ensure the consumer can make progress.
+- `max_poll_records` (default = `0`): Maximum number of records returned per poll. When set to 0 (default), returns all buffered records (unlimited). This can be used to control batch size when using `per_poll` and `per_partition` batching.
 - `tls`: see [TLS Configuration Settings](https://github.com/open-telemetry/opentelemetry-collector/blob/main/config/configtls/README.md) for the full set of available options.
 - `auth`
   - `plain_text` (Deprecated in v0.123.0: use sasl with mechanism set to PLAIN instead.)
@@ -141,6 +142,11 @@ The following settings can be optionally configured:
   - `multiplier`: The value multiplied by the backoff interval bounds
   - `randomization_factor`: A random factor used to calculate next backoff. Randomized interval = RetryInterval * (1 ± RandomizationFactor)
   - `max_elapsed_time`: The maximum amount of time trying to backoff before giving up. If set to 0, the retries are never stopped.
+- `batch`: Configuration for batch processing mode
+  - `mode`: (default = "per_record") Controls how messages are batched:
+    - `"per_record"`: Each record is processed individually
+    - `"per_partition"`: Each partition's records form a separate batch, processed independently
+    - `"per_poll"`: All partitions from a single poll are combined into one batch
 - `telemetry`
   - `metrics`
     - `kafka_receiver_records_delay`:
@@ -261,3 +267,44 @@ In the example above:
   but will exclude `logs-test` and `logs-dev`
 - For metrics: the receiver will consume from topics like `metrics-app`, `metrics-infra`
   but will exclude any topics starting with `metrics-internal-`
+
+#### Batch processing
+
+By default, the receiver processes records one at a time (`per_record` mode). Batch processing
+can be enabled to leverage Kafka's natural batching capabilities and avoid reliance on external
+batch processors that can lose data or exporters persistent queuing that are impossible to have in stateless deployments.
+
+Using batching combined with after processing marking allows high-throughput at-least-once delivery semantics in stateless environments with Kafka alone.
+
+> **Note on headers in batch mode:** In `per_partition` and `per_poll` modes, only the Kafka headers
+> from the first message in the batch are propagated to the consumer context. If individual messages
+> carry different metadata headers, only the first message's headers will be visible to downstream
+> consumers. Header extraction for resource attributes (`header_extraction`) still processes each
+> message's headers individually.
+
+**Per record** (default - each record processed individually):
+
+```yaml
+receivers:
+  kafka:
+    batch:
+      mode: per_record
+```
+
+**Per partition batch** (each partition forms a separate batch):
+
+```yaml
+receivers:
+  kafka:
+    batch:
+      mode: per_partition
+```
+
+**Per poll batch** (all partitions combined into a single batch):
+
+```yaml
+receivers:
+  kafka:
+    batch:
+      mode: per_poll
+```

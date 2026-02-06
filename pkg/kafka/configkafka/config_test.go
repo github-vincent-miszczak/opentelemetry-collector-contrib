@@ -182,6 +182,13 @@ func TestConsumerConfig(t *testing.T) {
 				MaxPartitionFetchSize: 1048576,
 			},
 		},
+		"max_poll_records": {
+			expected: func() ConsumerConfig {
+				cfg := NewDefaultConsumerConfig()
+				cfg.MaxPollRecords = 500
+				return cfg
+			}(),
+		},
 
 		// Invalid configurations
 		"invalid_initial_offset": {
@@ -192,6 +199,9 @@ func TestConsumerConfig(t *testing.T) {
 		},
 		"negative_min_fetch_size": {
 			expectedErr: "min_fetch_size (-100) must be non-negative",
+		},
+		"negative_max_poll_records": {
+			expectedErr: "max_poll_records (-1) must be non-negative",
 		},
 	})
 }

@@ -71,6 +71,21 @@ Only produced when franz-go is enabled.
 | ---- | ----------- | ------ |
 | node_id | The Kafka node ID. | Any Int |
 
+### otelcol_kafka_receiver_batch_size
+
+The number of records per partition in a processed batch. [Development]
+
+| Unit | Metric Type | Value Type | Stability |
+| ---- | ----------- | ---------- | --------- |
+| 1 | Gauge | Int | Development |
+
+#### Attributes
+
+| Name | Description | Values |
+| ---- | ----------- | ------ |
+| topic | The Kafka topic. | Any Str |
+| partition | The Kafka topic partition. | Any Int |
+
 ### otelcol_kafka_receiver_bytes
 
 The size in bytes of received records seen by the broker. [Development]

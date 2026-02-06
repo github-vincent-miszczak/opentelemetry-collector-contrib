@@ -142,6 +142,11 @@ type ConsumerConfig struct {
 
 	// GroupInstanceID specifies the ID of the consumer
 	GroupInstanceID string `mapstructure:"group_instance_id,omitempty"`
+
+	// MaxPollRecords controls the maximum number of records returned per poll.
+	// A value of 0 means unlimited (returns all buffered records).
+	// Defaults to 0 (unlimited) for backward compatibility.
+	MaxPollRecords int `mapstructure:"max_poll_records"`
 }
 
 func NewDefaultConsumerConfig() ConsumerConfig {
@@ -158,6 +163,7 @@ func NewDefaultConsumerConfig() ConsumerConfig {
 		MaxFetchSize:          1048576,
 		MaxFetchWait:          250 * time.Millisecond,
 		MaxPartitionFetchSize: 1048576,
+		MaxPollRecords:        0, // 0 means unlimited
 	}
 }
 
@@ -201,6 +207,9 @@ func (c ConsumerConfig) Validate() error {
 			c.MaxFetchSize,
 			c.MinFetchSize,
 		)
+	}
+	if c.MaxPollRecords < 0 {
+		return fmt.Errorf("max_poll_records (%d) must be non-negative", c.MaxPollRecords)
 	}
 
 	return nil

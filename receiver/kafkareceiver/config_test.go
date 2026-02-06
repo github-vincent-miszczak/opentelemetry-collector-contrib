@@ -248,6 +248,64 @@ func TestLoadConfig(t *testing.T) {
 			},
 		},
 		{
+			id: component.NewIDWithName(metadata.Type, "batch_per_poll"),
+			expected: &Config{
+				ClientConfig:   configkafka.NewDefaultClientConfig(),
+				ConsumerConfig: configkafka.NewDefaultConsumerConfig(),
+				Logs: TopicEncodingConfig{
+					Topics:   []string{"otlp_logs"},
+					Encoding: "otlp_proto",
+				},
+				Metrics: TopicEncodingConfig{
+					Topics:   []string{"otlp_metrics"},
+					Encoding: "otlp_proto",
+				},
+				Traces: TopicEncodingConfig{
+					Topics:   []string{"otlp_spans"},
+					Encoding: "otlp_proto",
+				},
+				Profiles: TopicEncodingConfig{
+					Topics:   []string{"otlp_profiles"},
+					Encoding: "otlp_proto",
+				},
+				ErrorBackOff: configretry.BackOffConfig{
+					Enabled: false,
+				},
+				Batch: BatchConfig{
+					Mode: BatchModePerPoll,
+				},
+			},
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "batch_per_partition"),
+			expected: &Config{
+				ClientConfig:   configkafka.NewDefaultClientConfig(),
+				ConsumerConfig: configkafka.NewDefaultConsumerConfig(),
+				Logs: TopicEncodingConfig{
+					Topics:   []string{"otlp_logs"},
+					Encoding: "otlp_proto",
+				},
+				Metrics: TopicEncodingConfig{
+					Topics:   []string{"otlp_metrics"},
+					Encoding: "otlp_proto",
+				},
+				Traces: TopicEncodingConfig{
+					Topics:   []string{"otlp_spans"},
+					Encoding: "otlp_proto",
+				},
+				Profiles: TopicEncodingConfig{
+					Topics:   []string{"otlp_profiles"},
+					Encoding: "otlp_proto",
+				},
+				ErrorBackOff: configretry.BackOffConfig{
+					Enabled: false,
+				},
+				Batch: BatchConfig{
+					Mode: BatchModePerPartition,
+				},
+			},
+		},
+		{
 			id: component.NewIDWithName(metadata.Type, "regex_topic_with_exclusion"),
 			expected: &Config{
 				ClientConfig:   configkafka.NewDefaultClientConfig(),
@@ -375,6 +433,41 @@ func TestConfigValidate(t *testing.T) {
 				},
 			},
 			expectedErr: "profiles.exclude_topics is configured but none of the configured profiles.topics use regex pattern (must start with '^')",
+		},
+		{
+			name: "valid batch mode per_record",
+			config: &Config{
+				Batch: BatchConfig{Mode: BatchModePerRecord},
+			},
+			expectedErr: "",
+		},
+		{
+			name: "valid batch mode per_partition",
+			config: &Config{
+				Batch: BatchConfig{Mode: BatchModePerPartition},
+			},
+			expectedErr: "",
+		},
+		{
+			name: "valid batch mode per_poll",
+			config: &Config{
+				Batch: BatchConfig{Mode: BatchModePerPoll},
+			},
+			expectedErr: "",
+		},
+		{
+			name: "valid batch mode empty (defaults to per_record)",
+			config: &Config{
+				Batch: BatchConfig{Mode: ""},
+			},
+			expectedErr: "",
+		},
+		{
+			name: "invalid batch mode",
+			config: &Config{
+				Batch: BatchConfig{Mode: "invalid_mode"},
+			},
+			expectedErr: `batch.mode must be one of "per_record", "per_partition", or "per_poll", got "invalid_mode"`,
 		},
 		{
 			name: "valid config without exclude_topic",
