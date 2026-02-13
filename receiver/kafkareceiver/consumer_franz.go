@@ -127,9 +127,7 @@ func (b *batchAccumulator) reset(size int) {
 	if size != len(b.results) {
 		b.results = make([]*partitionResult, size)
 	} else {
-		for i := range b.results {
-			b.results[i] = nil // clear previous results in case a partition is no longer assigned
-		}
+		clear(b.results)
 	}
 	b.size.Store(0)
 }
