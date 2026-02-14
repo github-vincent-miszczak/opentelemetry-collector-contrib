@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // kafkaMessage provides a generic interface for Kafka messages that abstracts
@@ -84,5 +85,12 @@ func (h franzHeaders) all() iter.Seq[header] {
 				return
 			}
 		}
+	}
+}
+
+// singleMessageIter creates an iterator that yields a single message with its attributes.
+func singleMessageIter(msg kafkaMessage, attrs attribute.Set) iter.Seq2[kafkaMessage, attribute.Set] {
+	return func(yield func(kafkaMessage, attribute.Set) bool) {
+		yield(msg, attrs)
 	}
 }

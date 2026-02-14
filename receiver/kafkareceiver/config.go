@@ -47,6 +47,9 @@ type Config struct {
 
 	// Telemetry controls optional telemetry configuration.
 	Telemetry TelemetryConfig `mapstructure:"telemetry"`
+
+	// Batch controls batch processing configuration.
+	Batch BatchConfig `mapstructure:"batch"`
 }
 
 func (c *Config) Unmarshal(conf *confmap.Conf) error {
@@ -187,6 +190,13 @@ func (c *Config) Validate() error {
 	if err := validateExcludeTopic("profiles", c.Profiles.Topics, c.Profiles.ExcludeTopics); err != nil {
 		return err
 	}
+
+	// Validate batch mode
+	if c.Batch.Mode != "" && c.Batch.Mode != BatchModePerRecord && c.Batch.Mode != BatchModePerPartition && c.Batch.Mode != BatchModePerPoll {
+		return fmt.Errorf("batch.mode must be one of %q, %q, or %q, got %q",
+			BatchModePerRecord, BatchModePerPartition, BatchModePerPoll, c.Batch.Mode)
+	}
+
 	return nil
 }
 
@@ -307,4 +317,33 @@ type MetricsConfig struct {
 type MetricConfig struct {
 	Enabled bool     `mapstructure:"enabled"`
 	_       struct{} // avoids unkeyed_literal_initialization
+}
+
+const (
+	// BatchModePerRecord processes each record individually.
+	// This is the default mode.
+	BatchModePerRecord = "per_record"
+
+	// BatchModePerPartition processes each partition's messages as a separate batch.
+	// Each partition's records are batched and processed independently.
+	BatchModePerPartition = "per_partition"
+
+	// BatchModePerPoll processes all partitions as a single batch per poll.
+	// All messages from all partitions in a single poll are accumulated and
+	// processed together.
+	BatchModePerPoll = "per_poll"
+)
+
+// BatchConfig controls batch processing behavior.
+type BatchConfig struct {
+	// Mode controls how messages are batched for processing.
+	// Valid values are:
+	//   - "per_record" (default): Each record is processed individually.
+	//   - "per_partition": Each partition's messages are batched and
+	//     processed independently.
+	//   - "per_poll": All messages across partitions from a single poll are
+	//     accumulated and processed as one batch.
+	Mode string `mapstructure:"mode"`
+
+	_ struct{} // avoids unkeyed_literal_initialization
 }

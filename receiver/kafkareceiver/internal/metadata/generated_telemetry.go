@@ -6,9 +6,10 @@ import (
 	"errors"
 	"sync"
 
-	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"go.opentelemetry.io/collector/component"
 )
 
 func Meter(settings component.TelemetrySettings) metric.Meter {
@@ -29,6 +30,7 @@ type TelemetryBuilder struct {
 	KafkaBrokerConnects                      metric.Int64Counter
 	KafkaBrokerThrottlingDuration            metric.Int64Histogram
 	KafkaBrokerThrottlingLatency             metric.Float64Histogram
+	KafkaReceiverBatchSize                   metric.Int64Gauge
 	KafkaReceiverBytes                       metric.Int64Counter
 	KafkaReceiverBytesUncompressed           metric.Int64Counter
 	KafkaReceiverCurrentOffset               metric.Int64Gauge
@@ -98,6 +100,12 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 		metric.WithDescription("The throttling latency in seconds imposed by the broker when receiving records. [Development]"),
 		metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries([]float64{0, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 25, 50, 75, 100}...),
+	)
+	errs = errors.Join(errs, err)
+	builder.KafkaReceiverBatchSize, err = builder.meter.Int64Gauge(
+		"otelcol_kafka_receiver_batch_size",
+		metric.WithDescription("The number of records per partition in a processed batch. [Development]"),
+		metric.WithUnit("1"),
 	)
 	errs = errors.Join(errs, err)
 	builder.KafkaReceiverBytes, err = builder.meter.Int64Counter(

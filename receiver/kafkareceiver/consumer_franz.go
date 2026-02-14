@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -38,8 +39,11 @@ type franzConsumer struct {
 	excludeTopics    []string
 	settings         receiver.Settings
 	telemetryBuilder *metadata.TelemetryBuilder
-	newConsumeFn     newConsumeMessageFunc
-	consumeMessage   consumeMessageFunc
+
+	// Message processing (works for both batch and non-batch via slice)
+	newConsumeFn    newConsumeMessagesFunc
+	consumeMessages consumeMessagesFunc
+	batch           *batchAccumulator // Only used in batch mode
 
 	mu             sync.RWMutex
 	started        chan struct{}
@@ -75,6 +79,293 @@ type pc struct {
 	wg sync.WaitGroup
 }
 
+type partitionResult struct {
+	index int
+
+	records             []*kgo.Record
+	pc                  *pc
+	topicPartition      *topicPartition
+	fetchTopicPartition *kgo.FetchTopicPartition
+}
+
+// batchAccumulator accumulates results from multiple partitions for batch processing.
+//
+// Concurrency model: reset() is called before partition goroutines are spawned,
+// append() is called concurrently from partition goroutines (each writing to a
+// unique index), and iterResults/getSize are called after wg.Wait(). The
+// wg.Wait() provides the happens-before guarantee between writes and reads,
+// so no additional synchronization is needed beyond the atomic on size
+// (which is read during accumulation to track progress).
+type batchAccumulator struct {
+	results []*partitionResult
+	size    atomic.Int64
+}
+
+func newBatchAccumulator() *batchAccumulator {
+	return &batchAccumulator{
+		results: make([]*partitionResult, 0),
+	}
+}
+
+func (b *batchAccumulator) iterResults(yield func(*partitionResult) bool) {
+	for _, pr := range b.results {
+		if pr == nil {
+			continue
+		}
+		if len(pr.records) == 0 {
+			continue
+		}
+		if !yield(pr) {
+			return
+		}
+	}
+}
+
+// reset initializes the batch accumulator for a new batch, resizing the results slice if needed and clearing previous results
+// size is the number of partitions in the current assignment
+func (b *batchAccumulator) reset(size int) {
+	if size != len(b.results) {
+		b.results = make([]*partitionResult, size)
+	} else {
+		clear(b.results)
+	}
+	b.size.Store(0)
+}
+
+// append stores a partition result at its pre-assigned index.
+// Thread-safety: each goroutine writes to a unique index (guaranteed by
+// fetchTopicPartitionIndex), so concurrent calls do not race on the slice.
+// close() is called after wg.Wait(), providing a happens-before guarantee.
+func (b *batchAccumulator) append(pr *partitionResult) {
+	b.results[pr.index] = pr
+	b.size.Add(int64(len(pr.records)))
+}
+
+// batchHandler handles message processing for a partition's records.
+type batchHandler interface {
+	// processPartitionRecords processes the records from a partition.
+	// Returns any fatal offset.
+	processPartitionRecords(ctx context.Context, partitionResult *partitionResult) (fatalOffset int64)
+
+	// close finalizes processing after all partitions have been handled.
+	// In per_poll mode, this is where the accumulated batch is processed.
+	// In per_record and per_partition modes, this is a no-op.
+	close(ctx context.Context)
+}
+
+// perRecordHandler processes messages one by one.
+type perRecordHandler struct {
+	consumer *franzConsumer
+}
+
+func (h *perRecordHandler) processPartitionRecords(ctx context.Context, pr *partitionResult) int64 {
+	fatalOffset := int64(-1)
+	var lastProcessed *kgo.Record
+
+	for _, msg := range pr.records {
+		// Pre-mark if configured
+		if !h.consumer.config.MessageMarking.After {
+			h.consumer.client.MarkCommitRecords(msg)
+		}
+
+		// Record telemetry
+		h.consumer.telemetryBuilder.KafkaReceiverCurrentOffset.Record(ctx, msg.Offset,
+			metric.WithAttributeSet(pr.pc.attrs))
+
+		// Process message with retry (single message via iterator)
+		if err := h.consumer.processWithRetry(pr.pc.ctx, pr.pc.backOff, pr.pc.logger, func() error {
+			return h.consumer.consumeMessages(pr.pc.ctx, singleMessageIter(wrapFranzMsg(msg), pr.pc.attrs))
+		}); err != nil {
+			if !h.consumer.skippable(err) {
+				// Can't mark → stop
+				pr.pc.logger.Error("unable to process message",
+					zap.Error(err),
+					zap.Int64("offset", msg.Offset),
+				)
+				fatalOffset = msg.Offset
+				return fatalOffset
+			}
+
+			// Skip message (pre-marking: already marked; post-marking: postHandle will mark lastProcessed)
+			pr.pc.logger.Error("failed to consume message, skipping due to message_marking config",
+				zap.Error(err),
+				zap.Int64("offset", msg.Offset),
+			)
+		}
+		lastProcessed = msg
+	}
+
+	if lastProcessed == nil {
+		return -1
+	}
+	h.consumer.recordOffsetLag(ctx, lastProcessed.Offset, pr.fetchTopicPartition.HighWatermark, pr.pc.attrs)
+	if h.consumer.config.MessageMarking.After {
+		h.consumer.client.MarkCommitRecords(lastProcessed)
+	}
+
+	return fatalOffset
+}
+
+func (h *perRecordHandler) close(_ context.Context) {}
+
+// perPollHandler accumulates records and processes them as a batch in close().
+// we use this over using Fetches.RecordIter() to keep the same per-partition processing logic regardless of batch mode, including per-partition telemetry recording.
+type perPollHandler struct {
+	consumer *franzConsumer
+	acc      *batchAccumulator
+}
+
+func (h *perPollHandler) processPartitionRecords(ctx context.Context, pr *partitionResult) int64 {
+	for _, msg := range pr.records {
+		// Pre-mark if configured
+		if !h.consumer.config.MessageMarking.After {
+			h.consumer.client.MarkCommitRecords(msg)
+		}
+
+		// Record telemetry
+		h.consumer.telemetryBuilder.KafkaReceiverCurrentOffset.Record(ctx, msg.Offset,
+			metric.WithAttributeSet(pr.pc.attrs))
+	}
+	h.acc.append(pr)
+
+	return -1
+}
+
+// close processes the accumulated batch after all partition goroutines have finished.
+// Unlike processPartitionRecords (which returns a fatalOffset for the caller to pause),
+// close() handles partition pausing directly because the batch spans multiple partitions
+// and errors must be applied to all of them at once.
+func (h *perPollHandler) close(ctx context.Context) {
+	if h.acc.size.Load() == 0 {
+		return
+	}
+
+	// Record batch size metric per partition
+	for pr := range h.acc.iterResults {
+		h.consumer.telemetryBuilder.KafkaReceiverBatchSize.Record(ctx, int64(len(pr.records)),
+			metric.WithAttributeSet(pr.pc.attrs))
+	}
+
+	// Create batch-level backoff
+	var batchBackOff *backoff.ExponentialBackOff
+	if h.consumer.config.ErrorBackOff.Enabled {
+		batchBackOff = newExponentialBackOff(h.consumer.config.ErrorBackOff)
+	}
+
+	// Create streaming iterator directly from accumulated results.
+	// Note: on retry, the entire batch is re-iterated and re-unmarshalled.
+	// This is a deliberate trade-off: avoiding cached state keeps memory usage
+	// bounded and simplifies the retry path at the cost of redundant work.
+	messagesIter := func(yield func(kafkaMessage, attribute.Set) bool) {
+		for pr := range h.acc.iterResults {
+			for _, rec := range pr.records {
+				if !yield(wrapFranzMsg(rec), pr.pc.attrs) {
+					return
+				}
+			}
+		}
+	}
+
+	// Process batch with retry
+	err := h.consumer.processWithRetry(ctx, batchBackOff, h.consumer.settings.Logger, func() error {
+		return h.consumer.consumeMessages(ctx, messagesIter)
+	})
+	// Handle offset marking based on error and config
+	if err != nil {
+		h.consumer.settings.Logger.Error("batch processing failed", zap.Error(err))
+		if !h.consumer.skippable(err) {
+			h.consumer.settings.Logger.Error("not marking offsets due to message_marking configuration, pausing affected partitions")
+			// Pause all affected partitions (similar to non-batch mode)
+			for pr := range h.acc.iterResults {
+				h.consumer.pausePartition(pr.topicPartition.topic, pr.topicPartition.partition, pr.records[0].Offset, h.consumer.settings.Logger)
+			}
+			return
+		}
+		// Error is skipped (mark_before: already marked, mark_after: will mark below)
+		h.consumer.settings.Logger.Error("failed to consume batch, skipping due to message_marking config",
+			zap.Int64("batch_size", h.acc.size.Load()),
+		)
+	}
+
+	for pr := range h.acc.iterResults {
+		last := pr.records[len(pr.records)-1]
+		h.consumer.recordOffsetLag(ctx, last.Offset, pr.fetchTopicPartition.HighWatermark, pr.pc.attrs)
+	}
+	// Mark offsets if After mode (success or error was skipped)
+	if h.consumer.config.MessageMarking.After {
+		for pr := range h.acc.iterResults {
+			last := pr.records[len(pr.records)-1]
+			h.consumer.client.MarkCommitRecords(last)
+		}
+	}
+}
+
+// perPartitionBatchHandler processes all partition records as a single batch.
+// Unlike batchHandler which accumulates across all partitions, this processes
+// each partition's batch independently in the partition goroutine.
+type perPartitionBatchHandler struct {
+	consumer *franzConsumer
+}
+
+func (h *perPartitionBatchHandler) processPartitionRecords(ctx context.Context, pr *partitionResult) int64 {
+	if len(pr.records) == 0 {
+		return -1
+	}
+
+	// Record batch size metric
+	h.consumer.telemetryBuilder.KafkaReceiverBatchSize.Record(ctx, int64(len(pr.records)),
+		metric.WithAttributeSet(pr.pc.attrs))
+
+	// Pre-mark and record telemetry before creating the iterator,
+	// so these side effects are not re-executed on retry.
+	for _, msg := range pr.records {
+		if !h.consumer.config.MessageMarking.After {
+			h.consumer.client.MarkCommitRecords(msg)
+		}
+		h.consumer.telemetryBuilder.KafkaReceiverCurrentOffset.Record(ctx, msg.Offset,
+			metric.WithAttributeSet(pr.pc.attrs))
+	}
+
+	messagesIter := func(yield func(kafkaMessage, attribute.Set) bool) {
+		for _, msg := range pr.records {
+			if !yield(wrapFranzMsg(msg), pr.pc.attrs) {
+				return
+			}
+		}
+	}
+
+	// Process entire partition batch with retry
+	if err := h.consumer.processWithRetry(pr.pc.ctx, pr.pc.backOff, pr.pc.logger, func() error {
+		return h.consumer.consumeMessages(pr.pc.ctx, messagesIter)
+	}); err != nil {
+		if !h.consumer.skippable(err) {
+			// Can't mark → stop
+			pr.pc.logger.Error("unable to process partition batch",
+				zap.Error(err),
+				zap.Int("batch_size", len(pr.records)),
+				zap.Int64("first_offset", pr.records[0].Offset),
+				zap.Int64("last_offset", pr.records[len(pr.records)-1].Offset),
+			)
+			return pr.records[0].Offset // Fatal at first message of batch
+		}
+
+		// Skip batch (pre-marking: already marked; post-marking: postHandle will mark lastProcessed)
+		pr.pc.logger.Error("failed to consume partition batch, skipping due to message_marking config",
+			zap.Error(err),
+			zap.Int("batch_size", len(pr.records)),
+		)
+	}
+	lastProcessed := pr.records[len(pr.records)-1]
+	h.consumer.recordOffsetLag(ctx, lastProcessed.Offset, pr.fetchTopicPartition.HighWatermark, pr.pc.attrs)
+	if h.consumer.config.MessageMarking.After {
+		h.consumer.client.MarkCommitRecords(lastProcessed)
+	}
+
+	return -1
+}
+
+func (h *perPartitionBatchHandler) close(_ context.Context) {}
+
 // add increments the wait group counter if the partition consumer is not
 // stopping. It returns true if the counter was incremented, false otherwise.
 func (p *pc) add(delta int) bool {
@@ -109,11 +400,16 @@ func newFranzKafkaConsumer(
 	set receiver.Settings,
 	topics []string,
 	excludeTopics []string,
-	newConsumeFn newConsumeMessageFunc,
+	newConsumeFn newConsumeMessagesFunc,
 ) (*franzConsumer, error) {
 	telemetryBuilder, err := metadata.NewTelemetryBuilder(set.TelemetrySettings)
 	if err != nil {
 		return nil, err
+	}
+
+	var batch *batchAccumulator
+	if config.Batch.Mode == BatchModePerPoll {
+		batch = newBatchAccumulator()
 	}
 
 	return &franzConsumer{
@@ -121,6 +417,7 @@ func newFranzKafkaConsumer(
 		topics:           topics,
 		excludeTopics:    excludeTopics,
 		newConsumeFn:     newConsumeFn,
+		batch:            batch,
 		settings:         set,
 		telemetryBuilder: telemetryBuilder,
 		started:          make(chan struct{}),
@@ -144,6 +441,99 @@ func (c *franzConsumer) reportRecoverable(err error) {
 		return
 	}
 	componentstatus.ReportStatus(c.host, componentstatus.NewRecoverableErrorEvent(err))
+}
+
+// skippable determines if an error can be skipped based on its type (permanent vs transient) and the message marking configuration. If the error is a backoffDoneError, it is only skippable if the message marking config allows skipping (since context cancellation during backoff is considered fatal if we can't skip).
+func (c *franzConsumer) skippable(err error) bool {
+	isPermanent := consumererror.IsPermanent(err)
+	isBackoffDone := errors.As(err, &backoffDoneError{})
+	canSkip := (isPermanent && c.config.MessageMarking.OnPermanentError) || (!isPermanent && c.config.MessageMarking.OnError)
+
+	// Context cancellation during backoff fatal if can't skip
+	if isBackoffDone {
+		return canSkip
+	}
+
+	return !c.config.MessageMarking.After || canSkip
+}
+
+type backoffDoneError struct {
+	error
+}
+
+// processWithRetry executes fn with exponential backoff retry for transient errors.
+func (c *franzConsumer) processWithRetry(ctx context.Context, backOff *backoff.ExponentialBackOff, logger *zap.Logger, fn func() error) error {
+	if backOff != nil {
+		defer backOff.Reset()
+	}
+
+	for {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+
+		// No retry for permanent errors
+		if consumererror.IsPermanent(err) {
+			return err
+		}
+
+		// Apply backoff for transient errors
+		if backOff != nil {
+			delay := backOff.NextBackOff()
+			if delay != backoff.Stop {
+				logger.Info("Backing off due to error",
+					zap.Error(err),
+					zap.Duration("delay", delay),
+				)
+				select {
+				case <-ctx.Done():
+					return backoffDoneError{context.Cause(ctx)}
+				case <-time.After(delay):
+					continue
+				}
+			}
+			logger.Warn("Max backoff elapsed",
+				zap.Duration("max_elapsed_time", backOff.MaxElapsedTime),
+			)
+		}
+
+		return err
+	}
+}
+
+// newMessagesHandler creates the appropriate handler based on batch config.
+func (c *franzConsumer) newMessagesHandler(assignmentsLen int) batchHandler {
+	switch c.config.Batch.Mode {
+	case BatchModePerPoll:
+		c.batch.reset(assignmentsLen) // Reset accumulator for each consume cycle
+		return &perPollHandler{
+			consumer: c,
+			acc:      c.batch,
+		}
+	case BatchModePerPartition:
+		return &perPartitionBatchHandler{consumer: c}
+	default: // per_record or empty (default)
+		return &perRecordHandler{consumer: c}
+	}
+}
+
+// pausePartition pauses fetching from a partition due to a fatal error.
+func (c *franzConsumer) pausePartition(topic string, partition int32, offset int64, logger *zap.Logger) {
+	c.client.PauseFetchPartitions(map[string][]int32{topic: {partition}})
+	logger.Error("pausing consumption of this topic/partition due to message_marking configuration",
+		zap.String("topic", topic),
+		zap.Int32("partition", partition),
+		zap.Int64("offset", offset),
+	)
+}
+
+// recordOffsetLag records the offset lag metric.
+func (c *franzConsumer) recordOffsetLag(ctx context.Context, currentOffset, highWatermark int64, attrs attribute.Set) {
+	c.telemetryBuilder.KafkaReceiverOffsetLag.Record(ctx,
+		(highWatermark-1)-currentOffset,
+		metric.WithAttributeSet(attrs),
+	)
 }
 
 func (c *franzConsumer) Start(ctx context.Context, host component.Host) error {
@@ -213,7 +603,7 @@ func (c *franzConsumer) Start(ctx context.Context, host component.Host) error {
 	if err != nil {
 		return err
 	}
-	c.consumeMessage = cm
+	c.consumeMessages = cm
 
 	go c.consumeLoop(context.Background())
 	return nil
@@ -227,12 +617,14 @@ func (c *franzConsumer) consumeLoop(ctx context.Context) {
 	}()
 
 	for {
-		// Consume messages until the ctx is cancelled (the client is closed).
-		// NOTE(marclop) we should make the fetch size configurable. It returns
-		// all the internally buffered records. This isn't something that's
-		// configurable in Sarama, and theoretically the max records to iterate
-		// on is a factor of default / max (byte) fetch size.
-		if !c.consume(ctx, -1) {
+		// MaxPollRecords controls how many records are returned per poll.
+		// When 0, returns all internally buffered records (unlimited).
+		// Negative values are rejected by config validation.
+		maxRecords := c.config.ConsumerConfig.MaxPollRecords
+		if maxRecords <= 0 {
+			maxRecords = -1 // franz-go convention for unlimited
+		}
+		if !c.consume(ctx, maxRecords) {
 			return
 		}
 	}
@@ -251,6 +643,7 @@ func (c *franzConsumer) consume(ctx context.Context, size int) bool {
 	// handle the errors that require a client restart above. The rest can
 	// simply be logged and keep fetching.
 	var hasError bool
+
 	fetch.EachError(func(topic string, partition int32, err error) {
 		c.settings.Logger.Error("consumer fetch error", zap.Error(err),
 			zap.String("topic", topic),
@@ -274,9 +667,16 @@ func (c *franzConsumer) consume(ctx context.Context, size int) bool {
 	maps.Copy(assignments, c.assignments)
 	c.mu.RUnlock()
 
+	// Create batch for this consume cycle (resets batch accumulator if needed)
+	batch := c.newMessagesHandler(len(assignments))
+
 	var wg sync.WaitGroup
+
+	// assign an index to each topic partition in the fetch to correlate with batch accumulator results (if batch enabled)
+	var fetchTopicPartitionIndex int
+
 	// Process messages on a per partition basis, wait for them to finish and
-	// commit the processed records (if autocommit is disabled).
+	// commit the processed records (if autocommit is disabled)
 	fetch.EachPartition(func(p kgo.FetchTopicPartition) {
 		count := len(p.Records)
 		if count == 0 {
@@ -306,70 +706,30 @@ func (c *franzConsumer) consume(ctx context.Context, size int) bool {
 			zap.Int64("start_offset", p.Records[0].Offset),
 			zap.Int64("end_offset", p.Records[count-1].Offset),
 		)
-		go func(pc *pc, msgs []*kgo.Record) {
+		go func(pr *partitionResult) {
 			defer wg.Done()
-			defer pc.done()
-			fatalOffset := int64(-1)
-			var lastProcessed *kgo.Record
-			for _, msg := range msgs {
-				if !c.config.MessageMarking.After {
-					c.client.MarkCommitRecords(msg)
-				}
-				c.telemetryBuilder.KafkaReceiverCurrentOffset.Record(ctx, msg.Offset, metric.WithAttributeSet(pc.attrs))
-				if err := c.handleMessage(pc, wrapFranzMsg(msg)); err != nil {
-					pc.logger.Error("unable to process message",
-						zap.Error(err),
-						zap.Int64("offset", msg.Offset),
-					)
-					// Pause consumption for partitions that have fatal errors,
-					// which isn't ideal since there needs to be some sort of manual
-					// intervention to unlock the partition.
-					isPermanent := consumererror.IsPermanent(err)
-					shouldMark := (!isPermanent && c.config.MessageMarking.OnError) || (isPermanent && c.config.MessageMarking.OnPermanentError)
+			defer pr.pc.done()
 
-					if !shouldMark {
-						fatalOffset = msg.Offset
-						break // Stop processing messages.
-					}
-				}
-				lastProcessed = msg // Store so we can commit later.
-			}
-			// Pause topic/partition processing locally, any rebalances that move
-			// away the process the partition regularly, which will re-process
-			// the message.
+			fatalOffset := batch.processPartitionRecords(ctx, pr)
 			if fatalOffset > -1 {
-				c.client.PauseFetchPartitions(map[string][]int32{
-					p.Topic: {p.Partition},
-				})
-				// We don't return false since we want to avoid shutting down
-				// the consumer loop and consumption due to message poisoning.
-				// If we did, we would cause an eventual systematic failure if
-				// there are more topic / partitions in this consumer group when
-				// the partition is rebalanced to another consumer in the group.
-				//
-				// Ideally, we would attempt to re-process permanent errors
-				// for up to N times and then pause processing, or even better,
-				// produce the message to a dead letter topic.
-				pc.logger.Error("unable to process message: pausing consumption of this topic / partition on this consumer instance due to message_marking configuration",
-					zap.Int64("offset", fatalOffset),
-				)
+				c.pausePartition(pr.topicPartition.topic, pr.topicPartition.partition, fatalOffset, pr.pc.logger)
 			}
-			if lastProcessed == nil {
-				return // No metrics nor marks to update.
-			}
-			// Otherwise, publish consumer lag.
-			c.telemetryBuilder.KafkaReceiverOffsetLag.Record(
-				context.Background(),
-				(p.HighWatermark-1)-(lastProcessed.Offset),
-				metric.WithAttributeSet(pc.attrs),
-			)
-			if c.config.MessageMarking.After {
-				c.client.MarkCommitRecords(lastProcessed)
-			}
-		}(assign, p.Records)
+		}(&partitionResult{
+			records:             p.Records,
+			pc:                  assign,
+			topicPartition:      &tp,
+			fetchTopicPartition: &p,
+			index:               fetchTopicPartitionIndex,
+		})
+
+		fetchTopicPartitionIndex++
 	})
 	// Wait for all records to be processed and commit if autocommit=false.
 	wg.Wait()
+
+	// Finalize processing (per_poll: processes accumulated messages and marks offsets; per_record/per_partition: no-op)
+	batch.close(ctx)
+
 	if !c.config.AutoCommit.Enable {
 		if err := c.client.CommitMarkedOffsets(ctx); err != nil {
 			c.settings.Logger.Error("failed to commit offsets", zap.Error(err))
@@ -503,60 +863,6 @@ func (c *franzConsumer) lost(ctx context.Context, _ *kgo.Client,
 		c.settings.Logger.Error("failed to commit marked offsets", zap.Error(err))
 		// Report recoverable error on commit errors.
 		c.reportRecoverable(err)
-	}
-}
-
-// handleMessage is called on a per-partition basis.
-func (c *franzConsumer) handleMessage(pc *pc, msg kafkaMessage) error {
-	if pc.backOff != nil {
-		defer pc.backOff.Reset()
-	}
-
-	for {
-		err := c.consumeMessage(pc.ctx, msg, pc.attrs)
-		if err == nil {
-			return nil // Successfully processed.
-		}
-		// In the future, with Consumer Share Groups, messages not processed
-		// within a configurable timeout, are re-delivered to the consumer in
-		// the Share group, however, at the time of writing this feature isn't
-		// yet GA nor widely deployed.
-		// Share groups are generally more in line with observability and OTel
-		// collector use cases than traditional consumer groups.
-		// https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka.
-		// One possible exception is if the OTel collector is used for analytics
-		// pipelines, where it may make sense to make share groups opt-in.
-		if pc.backOff != nil && !consumererror.IsPermanent(err) {
-			backOffDelay := pc.backOff.NextBackOff()
-			if backOffDelay != backoff.Stop {
-				pc.logger.Info("Backing off due to error from the next consumer.",
-					zap.Error(err),
-					zap.Duration("delay", backOffDelay),
-				)
-				select {
-				case <-pc.ctx.Done():
-					return context.Cause(pc.ctx)
-				case <-time.After(backOffDelay):
-					continue
-				}
-			}
-			pc.logger.Warn("Stop error backoff because the configured max_elapsed_time is reached",
-				zap.Duration("max_elapsed_time", pc.backOff.MaxElapsedTime),
-			)
-		}
-
-		isPermanent := consumererror.IsPermanent(err)
-		shouldMark := (!isPermanent && c.config.MessageMarking.OnError) || (isPermanent && c.config.MessageMarking.OnPermanentError)
-
-		if c.config.MessageMarking.After && !shouldMark {
-			// Only return an error if messages are marked after successful processing.
-			return err
-		}
-		pc.logger.Error("failed to consume message, skipping due to message_marking config",
-			zap.Error(err),
-			zap.Int64("offset", msg.offset()),
-		)
-		return nil
 	}
 }
 

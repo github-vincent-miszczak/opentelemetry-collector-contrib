@@ -6,6 +6,7 @@ package kafkareceiver // import "github.com/open-telemetry/opentelemetry-collect
 import (
 	"context"
 	"errors"
+	"iter"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -20,11 +21,14 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configretry"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/testdata"
 	"go.opentelemetry.io/collector/receiver/receiverhelper"
 	"go.opentelemetry.io/otel/attribute"
+	"go.uber.org/zap/zapcore"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/kafka/kafkatest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/kafka/configkafka"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kafkareceiver/internal/metadata"
 )
@@ -167,10 +171,10 @@ func TestConsumerShutdownConsuming(t *testing.T) {
 		var called atomic.Int64
 		var wg sync.WaitGroup
 		settings, _, _ := mustNewSettings(tb)
-		newConsumeFunc := func() (newConsumeMessageFunc, chan<- struct{}) {
+		newConsumeFunc := func() (newConsumeMessagesFunc, chan<- struct{}) {
 			consuming := make(chan struct{})
-			return func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessageFunc, error) {
-				return func(ctx context.Context, _ kafkaMessage, _ attribute.Set) error {
+			return func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+				return func(ctx context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
 					wg.Add(1)
 					defer wg.Done()
 
@@ -233,8 +237,8 @@ func TestConsumerShutdownConsuming(t *testing.T) {
 func TestConsumerShutdownNotStarted(t *testing.T) {
 	_, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, "test"))
 	settings, _, _ := mustNewSettings(t)
-	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessageFunc, error) {
-		return func(_ context.Context, _ kafkaMessage, _ attribute.Set) error {
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
 			return nil
 		}, nil
 	}
@@ -275,8 +279,8 @@ func TestRaceLostVsConsume(t *testing.T) {
 	settings, _, _ := mustNewSettings(t)
 
 	// Noop consume function.
-	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessageFunc, error) {
-		return func(context.Context, kafkaMessage, attribute.Set) error {
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(context.Context, iter.Seq2[kafkaMessage, attribute.Set]) error {
 			return nil
 		}, nil
 	}
@@ -308,8 +312,8 @@ func TestLost(t *testing.T) {
 	_, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, "test"))
 	settings, _, _ := mustNewSettings(t)
 
-	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessageFunc, error) {
-		return func(_ context.Context, _ kafkaMessage, _ attribute.Set) error {
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
 			return nil
 		}, nil
 	}
@@ -336,8 +340,8 @@ func TestFranzConsumer_UseLeaderEpoch_Smoke(t *testing.T) {
 
 	var called atomic.Int64
 	settings, _, _ := mustNewSettings(t)
-	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessageFunc, error) {
-		return func(_ context.Context, _ kafkaMessage, _ attribute.Set) error {
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
 			called.Add(1)
 			return nil
 		}, nil
@@ -418,12 +422,14 @@ func TestExcludeTopicWithRegex(t *testing.T) {
 	var called atomic.Int64
 
 	settings, _, _ := mustNewSettings(t)
-	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessageFunc, error) {
-		return func(_ context.Context, msg kafkaMessage, _ attribute.Set) error {
-			mu.Lock()
-			consumedTopics[msg.topic()]++
-			mu.Unlock()
-			called.Add(1)
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, msgs iter.Seq2[kafkaMessage, attribute.Set]) error {
+			for msg, _ := range msgs {
+				mu.Lock()
+				consumedTopics[msg.topic()]++
+				mu.Unlock()
+				called.Add(1)
+			}
 			return nil
 		}, nil
 	}
@@ -461,4 +467,791 @@ func TestExcludeTopicWithRegex(t *testing.T) {
 	require.Equal(t, 0, consumedTopics["logs-a"], "logs-a should be excluded")
 	require.Equal(t, 0, consumedTopics["logs-b"], "logs-b should be excluded")
 	require.Equal(t, 1, consumedTopics["logs-c"], "logs-c should be consumed")
+}
+
+func TestBatchModeProcessing(t *testing.T) {
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, _ := mustNewSettings(t)
+
+	// Enable per_poll batch mode
+	cfg.Batch.Mode = BatchModePerPoll
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	// Produce multiple records
+	numRecords := 5
+	rs := make([]*kgo.Record, numRecords)
+	for i := range numRecords {
+		rs[i] = &kgo.Record{Topic: topic, Value: data}
+	}
+
+	var batchCalls atomic.Int64
+	var totalMsgsInBatches atomic.Int64
+
+	// Create consume function that tracks batch calls
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, msgs iter.Seq2[kafkaMessage, attribute.Set]) error {
+			batchCalls.Add(1)
+			var count int64
+			for range msgs {
+				count++
+			}
+			totalMsgsInBatches.Add(count)
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for batch processing
+	deadline := time.After(5 * time.Second)
+	for totalMsgsInBatches.Load() < int64(numRecords) {
+		select {
+		case <-deadline:
+			t.Fatalf("expected to process %d messages in batches, got %d", numRecords, totalMsgsInBatches.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify batch processing - messages should be processed in batches, not one by one
+	assert.GreaterOrEqual(t, batchCalls.Load(), int64(1), "should have at least one batch call")
+	assert.Equal(t, int64(numRecords), totalMsgsInBatches.Load(), "all messages should be processed")
+}
+
+func TestBatchModeWithErrors(t *testing.T) {
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, _ := mustNewSettings(t)
+
+	// Enable per_poll batch mode with backoff
+	cfg.Batch.Mode = BatchModePerPoll
+	cfg.ErrorBackOff = configretry.BackOffConfig{
+		Enabled:         true,
+		InitialInterval: 10 * time.Millisecond,
+		MaxInterval:     50 * time.Millisecond,
+		MaxElapsedTime:  200 * time.Millisecond,
+	}
+	cfg.MessageMarking.OnError = true // Mark even on error
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	rs := []*kgo.Record{
+		{Topic: topic, Value: data},
+		{Topic: topic, Value: data},
+	}
+
+	var batchCalls atomic.Int64
+
+	// Create consume function that fails on first attempt
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
+			calls := batchCalls.Add(1)
+			if calls == 1 {
+				return errors.New("transient error")
+			}
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for batch processing with retry
+	deadline := time.After(5 * time.Second)
+	for batchCalls.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("expected batch to be retried, got %d calls", batchCalls.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify that batch was retried
+	assert.GreaterOrEqual(t, batchCalls.Load(), int64(2), "batch should be retried at least once")
+}
+
+func TestPerPartitionBatchMode(t *testing.T) {
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, _ := mustNewSettings(t)
+
+	// Enable per_partition batch mode
+	cfg.Batch.Mode = BatchModePerPartition
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	// Produce multiple records to single partition
+	numRecords := 5
+	rs := make([]*kgo.Record, numRecords)
+	for i := range numRecords {
+		rs[i] = &kgo.Record{Topic: topic, Value: data}
+	}
+
+	var batchCalls atomic.Int64
+	var totalMsgsInBatches atomic.Int64
+
+	// Create consume function that tracks batch calls
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, msgs iter.Seq2[kafkaMessage, attribute.Set]) error {
+			batchCalls.Add(1)
+			var count int64
+			for range msgs {
+				count++
+			}
+			totalMsgsInBatches.Add(count)
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for processing
+	deadline := time.After(5 * time.Second)
+	for totalMsgsInBatches.Load() < int64(numRecords) {
+		select {
+		case <-deadline:
+			t.Fatalf("expected to process %d messages, got %d", numRecords, totalMsgsInBatches.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify per-partition batching:
+	// - Messages should be processed in batches (not one-by-one like non-batch mode)
+	// - All messages should be processed
+	assert.GreaterOrEqual(t, batchCalls.Load(), int64(1), "should have at least one batch call")
+	assert.Equal(t, int64(numRecords), totalMsgsInBatches.Load(), "all messages should be processed")
+
+	// Key difference from non-batch: fewer calls than messages (batching occurred)
+	// In non-batch mode, we'd have numRecords calls. In batch mode, we have fewer.
+	assert.Less(t, batchCalls.Load(), int64(numRecords), "should batch messages (fewer calls than messages)")
+}
+
+func TestPerPartitionBatchModeWithError(t *testing.T) {
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, _ := mustNewSettings(t)
+
+	// Enable per_partition batch mode with backoff
+	cfg.Batch.Mode = BatchModePerPartition
+	cfg.ErrorBackOff = configretry.BackOffConfig{
+		Enabled:         true,
+		InitialInterval: 10 * time.Millisecond,
+		MaxInterval:     50 * time.Millisecond,
+		MaxElapsedTime:  200 * time.Millisecond,
+	}
+	cfg.MessageMarking.OnError = true // Mark even on error
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	rs := []*kgo.Record{
+		{Topic: topic, Value: data},
+		{Topic: topic, Value: data},
+	}
+
+	var batchCalls atomic.Int64
+
+	// Create consume function that fails on first attempt
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
+			calls := batchCalls.Add(1)
+			if calls == 1 {
+				return errors.New("transient error")
+			}
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for batch processing with retry
+	deadline := time.After(5 * time.Second)
+	for batchCalls.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("expected batch to be retried, got %d calls", batchCalls.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify that batch was retried
+	assert.GreaterOrEqual(t, batchCalls.Load(), int64(2), "batch should be retried at least once")
+}
+
+func TestBatchModeErrorSkipping(t *testing.T) {
+	// Test that batch mode with mark_before (After=false) skips errors and continues processing.
+	// This tests the fix for batchHandler.close error handling.
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, observedLogs := mustNewSettings(t)
+
+	// Enable per_poll batch mode with default marking (After=false = mark_before)
+	cfg.Batch.Mode = BatchModePerPoll
+	// Default MessageMarking: After=false, OnError=false, OnPermanentError=false
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	rs := []*kgo.Record{
+		{Topic: topic, Value: data},
+		{Topic: topic, Value: data},
+	}
+
+	var batchCalls atomic.Int64
+
+	// Create consume function that returns a permanent error on first call
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
+			calls := batchCalls.Add(1)
+			if calls == 1 {
+				// Return a permanent error - should be skipped in mark_before mode
+				return consumererror.NewPermanent(errors.New("permanent error"))
+			}
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce first batch of records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for first batch to be processed (with error)
+	deadline := time.After(5 * time.Second)
+	for batchCalls.Load() < 1 {
+		select {
+		case <-deadline:
+			t.Fatalf("expected batch to be processed, got %d calls", batchCalls.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	// Produce second batch of records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for second batch to be processed (should succeed)
+	deadline = time.After(5 * time.Second)
+	for batchCalls.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("expected second batch to be processed, got %d calls", batchCalls.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify that both batches were processed (error was skipped, not fatal)
+	assert.GreaterOrEqual(t, batchCalls.Load(), int64(2), "both batches should be processed")
+
+	// Verify error logs - should have "batch processing failed" and "failed to consume batch, skipping..."
+	errorLogs := observedLogs.FilterLevelExact(zapcore.ErrorLevel).All()
+	var foundBatchFailed, foundSkipping bool
+	for _, log := range errorLogs {
+		if log.Message == "batch processing failed" {
+			foundBatchFailed = true
+		}
+		if log.Message == "failed to consume batch, skipping due to message_marking config" {
+			foundSkipping = true
+		}
+	}
+	assert.True(t, foundBatchFailed, "should log 'batch processing failed'")
+	assert.True(t, foundSkipping, "should log 'failed to consume batch, skipping due to message_marking config'")
+}
+
+func TestBatchModeFatalError(t *testing.T) {
+	// Test that batch mode with mark_after (After=true) and fatal error stops processing.
+	// This tests the fatal error path in batchHandler.close.
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, observedLogs := mustNewSettings(t)
+
+	// Enable per_poll batch mode with mark_after (After=true)
+	cfg.Batch.Mode = BatchModePerPoll
+	cfg.MessageMarking.After = true
+	// OnError=false, OnPermanentError=false (default) means permanent errors are fatal
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	rs := []*kgo.Record{
+		{Topic: topic, Value: data},
+		{Topic: topic, Value: data},
+	}
+
+	var batchCalls atomic.Int64
+
+	// Create consume function that always returns a permanent error
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
+			batchCalls.Add(1)
+			// Return a permanent error - should be fatal in mark_after mode with default config
+			return consumererror.NewPermanent(errors.New("permanent error"))
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for batch to be processed
+	deadline := time.After(5 * time.Second)
+	for batchCalls.Load() < 1 {
+		select {
+		case <-deadline:
+			t.Fatalf("expected batch to be processed, got %d calls", batchCalls.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	// Give some time to ensure no retry happens (error is fatal, not retried)
+	time.Sleep(200 * time.Millisecond)
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify that only one batch call was made (error was fatal, not retried)
+	assert.Equal(t, int64(1), batchCalls.Load(), "should only process once (fatal error)")
+
+	// Verify error logs - should have "batch processing failed" and "not marking offsets..."
+	errorLogs := observedLogs.FilterLevelExact(zapcore.ErrorLevel).All()
+	var foundBatchFailed, foundNotMarking bool
+	for _, log := range errorLogs {
+		if log.Message == "batch processing failed" {
+			foundBatchFailed = true
+		}
+		if log.Message == "not marking offsets due to message_marking configuration, pausing affected partitions" {
+			foundNotMarking = true
+		}
+	}
+	assert.True(t, foundBatchFailed, "should log 'batch processing failed'")
+	assert.True(t, foundNotMarking, "should log 'not marking offsets due to message_marking configuration, pausing affected partitions'")
+}
+
+func TestBatchModeMarkAfterCommitsOffsets(t *testing.T) {
+	// Test that batch mode with mark_after (After=true) correctly marks and commits offsets
+	// via markBatchRecords after successful processing.
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, _ := mustNewSettings(t)
+
+	// Enable per_poll batch mode with mark_after (After=true)
+	cfg.Batch.Mode = BatchModePerPoll
+	cfg.MessageMarking.After = true
+	// Disable auto-commit to verify manual commits via markBatchRecords
+	cfg.AutoCommit.Enable = false
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	numRecords := 5
+	rs := make([]*kgo.Record, numRecords)
+	for i := range numRecords {
+		rs[i] = &kgo.Record{Topic: topic, Value: data}
+	}
+
+	var totalMsgsProcessed atomic.Int64
+
+	// Create consume function that succeeds
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, msgs iter.Seq2[kafkaMessage, attribute.Set]) error {
+			var count int64
+			for range msgs {
+				count++
+			}
+			totalMsgsProcessed.Add(count)
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for all messages to be processed
+	deadline := time.After(5 * time.Second)
+	for totalMsgsProcessed.Load() < int64(numRecords) {
+		select {
+		case <-deadline:
+			t.Fatalf("expected to process %d messages, got %d", numRecords, totalMsgsProcessed.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify committed offset - should be numRecords (offset 5 for 5 messages starting at 0)
+	offsets, err := kadm.NewClient(kafkaClient).FetchOffsets(ctx, cfg.ConsumerConfig.GroupID)
+	require.NoError(t, err)
+	offset, _ := offsets.Lookup(topic, 0)
+	assert.Equal(t, int64(numRecords), offset.At, "committed offset should match number of records processed via markBatchRecords")
+}
+
+func TestPerPartitionBatchModeErrorSkipping(t *testing.T) {
+	// Test that per-partition batch mode with mark_before (After=false) skips errors and continues.
+	// This tests the error skipping path in perPartitionBatchHandler.handleMessages.
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, observedLogs := mustNewSettings(t)
+
+	// Enable per_partition batch mode with default marking (After=false = mark_before)
+	cfg.Batch.Mode = BatchModePerPartition
+	// Default MessageMarking: After=false, OnError=false, OnPermanentError=false
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	rs := []*kgo.Record{
+		{Topic: topic, Value: data},
+		{Topic: topic, Value: data},
+	}
+
+	var batchCalls atomic.Int64
+
+	// Create consume function that returns a permanent error on first call
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
+			calls := batchCalls.Add(1)
+			if calls == 1 {
+				// Return a permanent error - should be skipped in mark_before mode
+				return consumererror.NewPermanent(errors.New("permanent error"))
+			}
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce first batch of records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for first batch to be processed (with error)
+	deadline := time.After(5 * time.Second)
+	for batchCalls.Load() < 1 {
+		select {
+		case <-deadline:
+			t.Fatalf("expected batch to be processed, got %d calls", batchCalls.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	// Produce second batch of records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for second batch to be processed (should succeed)
+	deadline = time.After(5 * time.Second)
+	for batchCalls.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("expected second batch to be processed, got %d calls", batchCalls.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify that both batches were processed (error was skipped, not fatal)
+	assert.GreaterOrEqual(t, batchCalls.Load(), int64(2), "both batches should be processed")
+
+	// Verify error logs - should have "failed to consume partition batch, skipping..."
+	errorLogs := observedLogs.FilterLevelExact(zapcore.ErrorLevel).All()
+	var foundSkipping bool
+	for _, log := range errorLogs {
+		if log.Message == "failed to consume partition batch, skipping due to message_marking config" {
+			foundSkipping = true
+		}
+	}
+	assert.True(t, foundSkipping, "should log 'failed to consume partition batch, skipping due to message_marking config'")
+}
+
+func TestPerPartitionBatchModeFatalError(t *testing.T) {
+	// Test that per-partition batch mode with mark_after (After=true) and fatal error stops processing.
+	// This tests the isFatal path in perPartitionBatchHandler.handleMessages (line 296).
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, _, observedLogs := mustNewSettings(t)
+
+	// Enable per_partition batch mode with mark_after (After=true)
+	cfg.Batch.Mode = BatchModePerPartition
+	cfg.MessageMarking.After = true
+	// OnError=false, OnPermanentError=false (default) means permanent errors are fatal
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	rs := []*kgo.Record{
+		{Topic: topic, Value: data},
+		{Topic: topic, Value: data},
+	}
+
+	var batchCalls atomic.Int64
+
+	// Create consume function that always returns a permanent error
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, _ iter.Seq2[kafkaMessage, attribute.Set]) error {
+			batchCalls.Add(1)
+			// Return a permanent error - should be fatal in mark_after mode with default config
+			return consumererror.NewPermanent(errors.New("permanent error"))
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for batch to be processed
+	deadline := time.After(5 * time.Second)
+	for batchCalls.Load() < 1 {
+		select {
+		case <-deadline:
+			t.Fatalf("expected batch to be processed, got %d calls", batchCalls.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	// Give some time to ensure no retry happens (error is fatal, not retried)
+	time.Sleep(200 * time.Millisecond)
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify that only one batch call was made (error was fatal, not retried)
+	assert.Equal(t, int64(1), batchCalls.Load(), "should only process once (fatal error)")
+
+	// Verify error logs - should have "unable to process partition batch"
+	errorLogs := observedLogs.FilterLevelExact(zapcore.ErrorLevel).All()
+	var foundUnableToProcess bool
+	for _, log := range errorLogs {
+		if log.Message == "unable to process partition batch" {
+			foundUnableToProcess = true
+		}
+	}
+	assert.True(t, foundUnableToProcess, "should log 'unable to process partition batch'")
+}
+
+func TestPerPollBatchModeMultiPartition(t *testing.T) {
+	// Test that per_poll mode correctly batches messages across multiple partitions.
+	topic := t.Name()
+	numPartitions := 3
+	cluster, clientConfig := kafkatest.NewCluster(t, kfake.SeedTopics(int32(numPartitions), topic))
+
+	// Create a producer client with manual partitioning so we control which partition each record lands on
+	producerClient, err := kgo.NewClient(
+		kgo.SeedBrokers(cluster.ListenAddrs()...),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+		kgo.ProducerBatchCompression(kgo.NoCompression()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(producerClient.Close)
+	t.Cleanup(func() { deleteConsumerGroups(t, producerClient) })
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.ClientConfig = clientConfig
+	cfg.InitialOffset = "earliest"
+	cfg.MaxFetchWait = 10 * time.Millisecond
+	cfg.Telemetry.Metrics.KafkaReceiverRecordsDelay.Enabled = true
+	settings, _, _ := mustNewSettings(t)
+
+	// Enable per_poll batch mode
+	cfg.Batch.Mode = BatchModePerPoll
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	// Produce records to specific partitions using manual partitioner
+	numRecordsPerPartition := 3
+	numRecords := numPartitions * numRecordsPerPartition
+	rs := make([]*kgo.Record, numRecords)
+	for i := range numRecords {
+		rs[i] = &kgo.Record{
+			Topic:     topic,
+			Value:     data,
+			Partition: int32(i % numPartitions),
+		}
+	}
+
+	var batchCalls atomic.Int64
+	var totalMsgsInBatches atomic.Int64
+	var partitionsSeen sync.Map
+
+	// Create consume function that tracks batch calls and partitions
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, msgs iter.Seq2[kafkaMessage, attribute.Set]) error {
+			batchCalls.Add(1)
+			var count int64
+			for msg, _ := range msgs {
+				count++
+				partitionsSeen.Store(msg.partition(), true)
+			}
+			totalMsgsInBatches.Add(count)
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records to specific partitions
+	require.NoError(t, producerClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for all messages to be processed
+	deadline := time.After(5 * time.Second)
+	for totalMsgsInBatches.Load() < int64(numRecords) {
+		select {
+		case <-deadline:
+			t.Fatalf("expected to process %d messages, got %d", numRecords, totalMsgsInBatches.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify all messages were processed
+	assert.Equal(t, int64(numRecords), totalMsgsInBatches.Load(), "all messages should be processed")
+
+	// Verify messages from multiple partitions were seen
+	var partitionCount int
+	partitionsSeen.Range(func(_, _ any) bool {
+		partitionCount++
+		return true
+	})
+	assert.Equal(t, numPartitions, partitionCount, "should see messages from all partitions")
+
+	// In per_poll mode, messages from multiple partitions should be batched together,
+	// resulting in fewer batch calls than the total number of records.
+	assert.Less(t, batchCalls.Load(), int64(numRecords), "should batch messages across partitions")
+}
+
+func TestPerPartitionBatchModeMetricAssertion(t *testing.T) {
+	// Test that KafkaReceiverBatchSize metric is recorded with correct values.
+	topic := t.Name()
+	kafkaClient, cfg := mustNewFakeCluster(t, kfake.SeedTopics(1, topic))
+	settings, tel, _ := mustNewSettings(t)
+
+	// Enable per_partition batch mode
+	cfg.Batch.Mode = BatchModePerPartition
+
+	// Create test records
+	traces := testdata.GenerateTraces(1)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+
+	numRecords := 5
+	rs := make([]*kgo.Record, numRecords)
+	for i := range numRecords {
+		rs[i] = &kgo.Record{Topic: topic, Value: data}
+	}
+
+	var totalMsgsInBatches atomic.Int64
+
+	// Create consume function
+	consumeFn := func(component.Host, *receiverhelper.ObsReport, *metadata.TelemetryBuilder) (consumeMessagesFunc, error) {
+		return func(_ context.Context, msgs iter.Seq2[kafkaMessage, attribute.Set]) error {
+			var count int64
+			for range msgs {
+				count++
+			}
+			totalMsgsInBatches.Add(count)
+			return nil
+		}, nil
+	}
+
+	ctx := t.Context()
+	consumer, err := newFranzKafkaConsumer(cfg, settings, []string{topic}, nil, consumeFn)
+	require.NoError(t, err)
+	require.NoError(t, consumer.Start(ctx, componenttest.NewNopHost()))
+
+	// Produce records
+	require.NoError(t, kafkaClient.ProduceSync(ctx, rs...).FirstErr())
+
+	// Wait for processing
+	deadline := time.After(5 * time.Second)
+	for totalMsgsInBatches.Load() < int64(numRecords) {
+		select {
+		case <-deadline:
+			t.Fatalf("expected to process %d messages, got %d", numRecords, totalMsgsInBatches.Load())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	// Verify that the batch_size metric was recorded
+	got, err := tel.GetMetric("otelcol_kafka_receiver_batch_size")
+	require.NoError(t, err)
+	assert.Equal(t, "otelcol_kafka_receiver_batch_size", got.Name)
+	assert.NotEmpty(t, got.Data, "batch_size metric should have data")
 }
