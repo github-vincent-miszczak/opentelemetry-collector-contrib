@@ -58,6 +58,11 @@ type pc struct {
 	// currentOffsetReportable flag to track when an active partition has a reportable current offset
 	currentOffsetReportable atomic.Bool
 
+	// draining is closed when a graceful revoke starts: the worker starts no
+	// new calls and exits once the calls it started have finished.
+	draining  chan struct{}
+	drainOnce sync.Once
+
 	// mu prevents cancellation from racing a new wg.Add.
 	mu sync.RWMutex
 	// wg tracks the number of in-flight message processing goroutines for this
@@ -76,6 +81,20 @@ func (p *pc) add() bool {
 	}
 	p.wg.Add(1)
 	return true
+}
+
+// startDrain stops the worker from starting new calls.
+func (p *pc) startDrain() {
+	p.drainOnce.Do(func() { close(p.draining) })
+}
+
+func (p *pc) isDraining() bool {
+	select {
+	case <-p.draining:
+		return true
+	default:
+		return false
+	}
 }
 
 // cancelContext cancels the partition consumer context while holding the write
@@ -130,12 +149,14 @@ func (c *franzConsumer) runPartitionWorker(pc *pc, tp topicPartition) {
 		select {
 		case <-pc.ctx.Done():
 			return
+		case <-pc.draining:
+			return
 		case <-pc.mailbox.notify:
 		case <-windowFailed:
 		}
 
 		for {
-			if pc.ctx.Err() != nil {
+			if pc.ctx.Err() != nil || pc.isDraining() {
 				return
 			}
 			var batch kgo.FetchTopicPartition
@@ -393,7 +414,9 @@ func (c *franzConsumer) maxInFlight() int {
 func (c *franzConsumer) processRecordsConcurrent(pc *pc, p kgo.FetchTopicPartition) (fatalRecord *kgo.Record, fatalIsPermanent bool) {
 	w := pc.window
 	for _, msg := range p.Records {
-		if pc.ctx.Err() != nil {
+		// Records not started yet sit above every started one, so stopping
+		// here on a drain leaves no hole below the marks.
+		if pc.ctx.Err() != nil || pc.isDraining() {
 			break
 		}
 		pc.currentOffset.Store(msg.Offset)

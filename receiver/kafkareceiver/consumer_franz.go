@@ -619,6 +619,7 @@ func (c *franzConsumer) assigned(ctx context.Context, cl *kgo.Client, assigned m
 					attribute.Int64("partition", int64(partition)),
 				),
 			}
+			partitionConsumer.draining = make(chan struct{})
 			partitionConsumer.ctx, partitionConsumer.cancel = context.WithCancelCause(ctx)
 			tp := topicPartition{topic: topic, partition: partition}
 			c.assignments[tp] = &partitionConsumer
@@ -649,6 +650,7 @@ func (c *franzConsumer) lost(ctx context.Context, _ *kgo.Client,
 	lost map[string][]int32, fatal bool,
 ) {
 	independent := c.config.PartitionProcessing.Independent
+	drain := !fatal && independent && c.config.PartitionProcessing.DrainTimeout > 0
 
 	c.mu.Lock()
 	stopping := make(map[topicPartition]*pc)
@@ -664,6 +666,15 @@ func (c *franzConsumer) lost(ctx context.Context, _ *kgo.Client,
 			// balancer on topic lost/deleted.
 			pc, ok := c.assignments[tp]
 			if !ok {
+				continue
+			}
+			if drain {
+				// Graceful revoke: drop the waiting batches, let the started
+				// calls finish, and cancel after the drain below.
+				pc.startDrain()
+				pc.mailbox.discard()
+				stopping[tp] = pc
+				c.telemetryBuilder.KafkaReceiverPartitionClose.Add(context.Background(), 1)
 				continue
 			}
 			pc.cancelContext(errors.New(
@@ -701,6 +712,15 @@ func (c *franzConsumer) lost(ctx context.Context, _ *kgo.Client,
 		return
 	}
 
+	if drain && len(stopping) > 0 {
+		c.drainPartitionConsumers(ctx, stopping)
+		for _, pc := range stopping {
+			pc.cancelContext(errors.New(
+				"stopping processing: partition reassigned or lost",
+			))
+		}
+	}
+
 	for _, pc := range stopping {
 		pc.wg.Wait()
 	}
@@ -715,6 +735,34 @@ func (c *franzConsumer) lost(ctx context.Context, _ *kgo.Client,
 	if err := c.client.CommitMarkedOffsets(ctx); err != nil {
 		c.settings.Logger.Error("failed to commit offsets", zap.Error(err))
 		c.reportRecoverable(err)
+	}
+}
+
+// drainPartitionConsumers waits up to drain_timeout for revoked workers to
+// finish the calls they started. Their completions mark offsets, so the commit
+// in lost() covers every record that was handed to the pipeline.
+func (c *franzConsumer) drainPartitionConsumers(ctx context.Context, stopping map[topicPartition]*pc) {
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, pc := range stopping {
+			pc.wg.Wait()
+		}
+	}()
+	timeout := c.config.PartitionProcessing.DrainTimeout
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		c.settings.Logger.Info("drained revoked partitions",
+			zap.Int("partitions", len(stopping)),
+			zap.Duration("elapsed", time.Since(start)))
+	case <-ctx.Done():
+	case <-timer.C:
+		c.settings.Logger.Warn("revoked partitions did not drain before drain_timeout, cancelling",
+			zap.Int("partitions", len(stopping)),
+			zap.Duration("timeout", timeout))
 	}
 }
 

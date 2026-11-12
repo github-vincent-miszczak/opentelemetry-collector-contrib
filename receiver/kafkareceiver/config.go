@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configretry"
@@ -109,6 +110,9 @@ func (c *Config) Validate() error {
 		}
 		if c.PartitionProcessing.MaxInFlight.Bytes < 0 {
 			return errors.New("partition_processing.max_in_flight.bytes must not be negative")
+		}
+		if c.PartitionProcessing.DrainTimeout < 0 {
+			return errors.New("partition_processing.drain_timeout must not be negative")
 		}
 		switch c.PartitionProcessing.MaxInFlight.Window {
 		case InFlightWindowPerFetch:
@@ -223,6 +227,14 @@ type PartitionProcessing struct {
 	// MaxInFlight limits concurrent unmarshal-plus-Consume calls for each
 	// independent partition worker.
 	MaxInFlight MaxInFlightConfig `mapstructure:"max_in_flight"`
+
+	// DrainTimeout is how long a gracefully revoked partition worker, including
+	// one revoked on shutdown, may wait for the calls it already started before
+	// they are cancelled. Their offsets are then marked and committed before the
+	// partition moves, so the next owner does not consume them again. It blocks
+	// the rebalance callback, so keep it well below the rebalance timeout.
+	// 0 (default) cancels the calls at once.
+	DrainTimeout time.Duration `mapstructure:"drain_timeout"`
 }
 
 // MaxPrefetchConfig limits the fetched batches waiting for one partition worker.
